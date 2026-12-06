@@ -12,5 +12,7 @@
   <key>CFBundleVersion</key><string>1</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
+  <key>NSLocationUsageDescription</key><string>Uyku reads Wi-Fi network names to find your backup network when the Mac goes offline.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>Uyku reads Wi-Fi network names to find your backup network when the Mac goes offline.</string>
 </dict>
 </plist>

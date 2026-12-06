@@ -42,7 +42,19 @@ Options:
 
 - **Icon:** eye, emoji faces, sun and moon, or a plain switch.
 - **Don't ask for my password:** see below.
+- **Battery limit:** on battery, let the Mac sleep again at 10% or 5%, or never.
+- **Join a network when offline:** the name of a backup Wi-Fi network, such as your phone's hotspot. See below.
 - **Start at login:** bring the eye back after every restart.
+
+## Backup network
+
+With the lid closed and the Mac in a bag, it can lose your home Wi-Fi and sit offline. Give Uyku the name of a backup network, such as your phone's hotspot, and it joins that network when the connection is gone.
+
+- While the Mac is online, Uyku does nothing. It never switches you away from a working network.
+- Once the connection drops, it waits 30 seconds, then looks for the backup network every 30 seconds for the first 10 minutes and every 2 minutes after that.
+- Join the backup network once by hand first. macOS keeps its password in the keychain; Uyku never sees or stores it.
+- macOS shows Wi-Fi names only to apps with Location access, so Uyku asks for it when you set a network.
+- On an iPhone, turn on **Allow Others to Join** under Personal Hotspot so the hotspot stays visible.
 
 ## The password
 
@@ -59,7 +71,7 @@ Nothing else is allowed by that rule. To be asked every time instead, right-clic
 
 A Mac that cannot sleep keeps running in a closed bag. It gets hot and drains the battery. Close the eye before you pack the Mac away.
 
-As a safety net, Uyku checks the battery once a minute. On battery power at 10% or less, it lets the Mac sleep again if the passwordless option is on, and warns you if it is not.
+As a safety net, Uyku checks the battery once a minute. On battery power at the chosen limit (10% unless you change it), it lets the Mac sleep again if the passwordless option is on, and warns you if it is not.
 
 ## How it works
 

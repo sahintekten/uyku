@@ -7,6 +7,9 @@
 // Click the eye to switch. Right-click for options.
 
 import Cocoa
+import CoreLocation
+import CoreWLAN
+import Network
 import ServiceManagement
 
 // MARK: - Text
@@ -17,7 +20,21 @@ func L(_ tr: String, _ en: String) -> String { isTurkish ? tr : en }
 // MARK: - System
 
 let sudoersPath = "/etc/sudoers.d/uyku"
-let lowBatteryPercent = 10
+
+/// On battery at or below this charge, Uyku lets the Mac sleep again. 0 turns the check off.
+let batteryLimitKey = "pilSiniri"
+let batteryLimitChoices = [10, 5, 0]
+var batteryLimit: Int {
+    get { (UserDefaults.standard.object(forKey: batteryLimitKey) as? Int) ?? 10 }
+    set { UserDefaults.standard.set(newValue, forKey: batteryLimitKey) }
+}
+
+/// The Wi-Fi network (for example a phone's hotspot) to join when the Mac loses its connection.
+let backupNetworkKey = "yedekAg"
+var backupNetwork: String {
+    get { UserDefaults.standard.string(forKey: backupNetworkKey) ?? "" }
+    set { UserDefaults.standard.set(newValue, forKey: backupNetworkKey) }
+}
 
 @discardableResult
 func run(_ path: String, _ args: [String]) -> (status: Int32, out: String) {
@@ -102,13 +119,76 @@ func removePasswordless() -> Bool {
                                                        "Enter your password to remove the passwordless rule."))
 }
 
-/// True when the Mac runs on battery and the charge is at or below `lowBatteryPercent`.
+/// True when the Mac runs on battery and the charge is at or below the chosen limit.
 func batteryIsLow() -> Bool {
+    let limit = batteryLimit
+    guard limit > 0 else { return false }
     let out = run("/usr/bin/pmset", ["-g", "batt"]).out
     guard out.contains("Battery Power"),
           let r = out.range(of: "[0-9]+%", options: .regularExpression),
           let percent = Int(out[r].dropLast()) else { return false }
-    return percent <= lowBatteryPercent
+    return percent <= limit
+}
+
+// MARK: - Backup network
+
+/// Joins `backupNetwork` only while the Mac has no connection. It tries every 30 seconds for the
+/// first 10 minutes offline, then every 2 minutes. While the Mac is online it does nothing.
+final class Reconnector {
+    private let monitor = NWPathMonitor()
+    private let queue = DispatchQueue(label: "uyku.reconnect")
+    private var online = true
+    private var offlineSince: Date?
+    private var pending: DispatchWorkItem?
+    var onJoined: ((String) -> Void)?
+
+    func start() {
+        monitor.pathUpdateHandler = { [weak self] path in self?.update(online: path.status == .satisfied) }
+        monitor.start(queue: queue)
+    }
+
+    /// Called when the person picks another network in the menu.
+    func settingsChanged() { queue.async { self.update(online: self.online) } }
+
+    private func update(online: Bool) {
+        self.online = online
+        if online || backupNetwork.isEmpty {
+            offlineSince = nil
+            pending?.cancel(); pending = nil
+        } else if offlineSince == nil {
+            offlineSince = Date()
+            schedule()   // first try after 30 s: a short drop at home usually fixes itself
+        }
+    }
+
+    private func schedule() {
+        guard let since = offlineSince else { return }
+        let delay: TimeInterval = Date().timeIntervalSince(since) < 600 ? 30 : 120
+        let work = DispatchWorkItem { [weak self] in self?.attempt() }
+        pending = work
+        queue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func attempt() {
+        guard !online, offlineSince != nil else { return }
+        let name = backupNetwork
+        if !name.isEmpty, join(name) { onJoined?(name) }
+        if !online { schedule() }
+    }
+
+    /// Scans for the network and joins it with the password macOS saved when you joined it once.
+    private func join(_ name: String) -> Bool {
+        guard let wifi = CWWiFiClient.shared().interface(), let device = wifi.interfaceName else { return false }
+        if !wifi.powerOn() { try? wifi.setPower(true) }
+        if wifi.ssid() == name { return false }
+        guard let network = (try? wifi.scanForNetworks(withName: name))?.first(where: { $0.ssid == name }) else {
+            return false
+        }
+        if (try? wifi.associate(to: network, password: nil)) != nil { return true }
+        // Fallback: networksetup takes the password from the keychain entry macOS saved.
+        let result = run("/usr/sbin/networksetup", ["-setairportnetwork", device, name])
+        return result.status == 0 && !result.out.lowercased().contains("could not")
+    }
 }
 
 func notify(_ text: String) {
@@ -212,8 +292,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var busy = false
     private var ticks = 0
     private var warnedLowBattery = false
+    private let reconnector = Reconnector()
+    /// macOS shows Wi-Fi network names only to apps with Location access.
+    private let location = CLLocationManager()
 
     func applicationDidFinishLaunching(_ note: Notification) {
+        reconnector.onJoined = { name in
+            DispatchQueue.main.async {
+                notify(L("Bağlantı gitti, \(name) ağına bağlandım.", "Connection lost. Joined \(name)."))
+            }
+        }
+        reconnector.start()
+        if !backupNetwork.isEmpty { location.requestWhenInUseAuthorization() }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.target = self
@@ -308,6 +398,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         passwordless.state = passwordlessInstalled ? .on : .off
         menu.addItem(passwordless)
 
+        let battery = NSMenuItem(title: L("Pil sınırı", "Battery limit"), action: nil, keyEquivalent: "")
+        let batteryMenu = NSMenu()
+        for limit in batteryLimitChoices {
+            let title = limit == 0 ? L("Kapalı", "Off")
+                                   : L("%\(limit) altında uyumaya izin ver", "Let it sleep at \(limit)% or less")
+            let entry = NSMenuItem(title: title, action: #selector(pickBatteryLimit(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.tag = limit
+            entry.state = limit == batteryLimit ? .on : .off
+            batteryMenu.addItem(entry)
+        }
+        battery.submenu = batteryMenu
+        menu.addItem(battery)
+
+        let backupTitle = backupNetwork.isEmpty
+            ? L("Bağlantı giderse ağa katıl…", "Join a network when offline…")
+            : L("Bağlantı giderse: \(backupNetwork)", "When offline, join: \(backupNetwork)")
+        let backup = NSMenuItem(title: backupTitle, action: #selector(pickBackupNetwork), keyEquivalent: "")
+        backup.target = self
+        backup.state = backupNetwork.isEmpty ? .off : .on
+        menu.addItem(backup)
+
         let login = NSMenuItem(title: L("Açılışta başlat", "Start at login"), action: #selector(toggleLogin), keyEquivalent: "")
         login.target = self
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
@@ -326,6 +438,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func pickIcon(_ sender: NSMenuItem) {
         if let style = IconStyle(rawValue: sender.tag) { IconStyle.current = style }
         show(sleepDisabled())
+    }
+
+    @objc private func pickBatteryLimit(_ sender: NSMenuItem) {
+        batteryLimit = sender.tag
+    }
+
+    @objc private func pickBackupNetwork() {
+        let alert = NSAlert()
+        alert.messageText = L("Bağlantı giderse hangi ağa katılsın?", "Which network should Uyku join when offline?")
+        alert.informativeText = L(
+            "Örneğin telefonunun hotspot adı. Uyku yalnız internet yokken bu ağı arar: ilk 10 dakika 30 saniyede bir, sonra 2 dakikada bir. Bu ağa bir kez elle bağlanmış olman gerekir; şifreyi macOS saklar. Boş bırakırsan kapanır.",
+            "For example your phone's hotspot. Uyku looks for it only while there is no connection: every 30 seconds for the first 10 minutes, then every 2 minutes. Join it once by hand first so macOS keeps its password. Leave it empty to turn this off.")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = backupNetwork
+        field.placeholderString = L("Ağ adı", "Network name")
+        alert.accessoryView = field
+        alert.addButton(withTitle: L("Kaydet", "Save"))
+        alert.addButton(withTitle: L("Vazgeç", "Cancel"))
+        NSApp.activate(ignoringOtherApps: true)
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        backupNetwork = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !backupNetwork.isEmpty { location.requestWhenInUseAuthorization() }
+        reconnector.settingsChanged()
     }
 
     @objc private func togglePasswordless() {
