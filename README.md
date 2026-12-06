@@ -72,7 +72,13 @@ Nothing else is allowed by that rule. To be asked every time instead, right-clic
 
 A Mac that cannot sleep keeps running in a closed bag. It gets hot and drains the battery. Close the eye before you pack the Mac away.
 
-As a safety net, Uyku checks the battery once a minute. On battery power at the chosen limit (10% unless you change it), it lets the Mac sleep again if the passwordless option is on, and warns you if it is not.
+As a safety net, with the passwordless option on, Uyku lets the Mac sleep again when:
+
+- it runs on battery at the chosen limit (10% unless you change it; checked once a minute),
+- macOS reports it as too hot (checked every few seconds),
+- Uyku itself quits or crashes; a small background watcher turns normal sleep back on.
+
+If the lid is closed at that moment, Uyku also puts the Mac to sleep right away with `pmset sleepnow`, because turning the setting off alone does not always make a closed Mac sleep. Without the passwordless option, Uyku can only warn you.
 
 ## How it works
 
@@ -100,7 +106,7 @@ curl -fsSL https://raw.githubusercontent.com/sahintekten/uyku/main/install.sh | 
 
 Parolayı yalnız ilk tıklamada bir kez sorar, sonra bir daha sormaz. Sağ tıklayınca simgeyi değiştirebilir, istersen parolanın her seferinde sorulmasını açabilir ve gözün her açılışta kendiliğinden gelmesini sağlayabilirsin. Mac'in dili Türkçeyse menü de Türkçe çıkar.
 
-Uyumayan Mac kapalı çantada ısınır ve pili bitirir; Mac'i çantaya koymadan önce gözü kapat.
+Uyumayan Mac kapalı çantada ısınır ve pili bitirir; Mac'i çantaya koymadan önce gözü kapat. Yedek olarak Uyku, pil seçtiğin sınıra inince, Mac ısınınca ya da Uyku kapanınca normal uykuyu geri açar; kapak kapalıysa Mac'i hemen uyutur.
 
 ## License
 

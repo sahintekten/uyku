@@ -130,6 +130,40 @@ func batteryIsLow() -> Bool {
     return percent <= limit
 }
 
+/// True when macOS reports the Mac as too hot (thermal state serious or critical).
+func tooHot() -> Bool {
+    ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+}
+
+let lidCheck = "/usr/sbin/ioreg -r -k AppleClamshellState -d 4 | /usr/bin/grep -q '\"AppleClamshellState\" = Yes'"
+
+func lidClosed() -> Bool {
+    run("/bin/sh", ["-c", lidCheck]).status == 0
+}
+
+/// With the lid closed, turning `disablesleep` off is not always enough: the Mac can stay
+/// awake in the bag. `pmset sleepnow` needs no administrator rights.
+func sleepNowIfLidClosed() {
+    if lidClosed() { run("/usr/bin/pmset", ["sleepnow"]) }
+}
+
+/// Starts a small background shell that waits for Uyku to exit. If Uyku quits or crashes while
+/// the Mac is kept awake, the shell turns normal sleep back on (and sleeps a closed Mac), so a
+/// Mac is never left awake with no app watching its battery and temperature.
+func startWatchdog() {
+    let pid = ProcessInfo.processInfo.processIdentifier
+    let script = "while /bin/kill -0 \(pid) 2>/dev/null; do /bin/sleep 5; done; "
+        + "/usr/bin/pmset -g | /usr/bin/grep -Eq 'SleepDisabled[[:space:]]+1' || exit 0; "
+        + "/usr/bin/sudo -n /usr/bin/pmset -a disablesleep 0 || exit 0; "
+        + "\(lidCheck) && /usr/bin/pmset sleepnow"
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", script]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try? p.run()
+}
+
 // MARK: - Backup network
 
 /// Joins `backupNetwork` only while the Mac has no connection. It tries every 30 seconds for the
@@ -353,7 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var item: NSStatusItem!
     private var busy = false
     private var ticks = 0
-    private var warnedLowBattery = false
+    private var warnedSafety = false
     private let reconnector = Reconnector()
     /// macOS shows Wi-Fi network names only to apps with Location access.
     private let location = CLLocationManager()
@@ -364,6 +398,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 notify(L("Bağlantı gitti, \(name) ağına bağlandım.", "Connection lost. Joined \(name)."))
             }
         }
+        startWatchdog()
         reconnector.start()
         if !backupNetwork.isEmpty { askForLocation() }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -380,26 +415,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func tick() {
         guard !busy else { return }
         ticks += 1
-        let checkBattery = ticks % 20 == 0          // once a minute
+        let checkBattery = ticks % 20 == 0          // once a minute; temperature every tick
         DispatchQueue.global(qos: .utility).async {
             var awake = sleepDisabled()
+            let hot = tooHot()
+            let low = checkBattery && batteryIsLow()
             var message: String?
-            if checkBattery {
-                if awake && batteryIsLow() {
-                    if setSleepDisabledSilently(false) {
-                        awake = false
-                        message = L("Pil azaldı, Mac yeniden normal uyuyacak.", "Battery is low. This Mac can sleep again.")
-                    } else if !self.warnedLowBattery {
-                        self.warnedLowBattery = true
-                        message = L("Pil azaldı ve Mac hâlâ uyumuyor.", "Battery is low and this Mac still cannot sleep.")
-                    }
-                } else if !batteryIsLow() {
-                    self.warnedLowBattery = false
+            var sleepAfter = false
+            if awake && (hot || low) {
+                let reason = hot ? L("Mac ısındı", "This Mac is too hot") : L("Pil azaldı", "Battery is low")
+                if setSleepDisabledSilently(false) {
+                    awake = false
+                    sleepAfter = true
+                    message = reason + L(", Mac yeniden normal uyuyacak.", ". It can sleep again.")
+                    log("safety stop: \(hot ? "thermal" : "battery")")
+                } else if !self.warnedSafety {
+                    self.warnedSafety = true
+                    message = reason + L(" ve Mac hâlâ uyumuyor.", " and it still cannot sleep.")
                 }
+            } else if !hot && checkBattery && !low {
+                self.warnedSafety = false
             }
             DispatchQueue.main.async {
                 self.show(awake)
                 if let message = message { notify(message) }
+            }
+            // Give the notification a moment before a closed Mac goes to sleep.
+            if sleepAfter {
+                Thread.sleep(forTimeInterval: 3)
+                sleepNowIfLidClosed()
             }
         }
     }
