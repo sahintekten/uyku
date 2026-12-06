@@ -37,13 +37,13 @@ var backupNetwork: String {
 }
 
 @discardableResult
-func run(_ path: String, _ args: [String]) -> (status: Int32, out: String) {
+func run(_ path: String, _ args: [String], stderr: Bool = false) -> (status: Int32, out: String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
     let pipe = Pipe()
     p.standardOutput = pipe
-    p.standardError = FileHandle.nullDevice
+    p.standardError = stderr ? pipe : FileHandle.nullDevice
     do { try p.run() } catch { return (-1, "") }
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
@@ -151,6 +151,7 @@ final class Reconnector {
     func settingsChanged() { queue.async { self.update(online: self.online) } }
 
     private func update(online: Bool) {
+        if online != self.online { log(online ? "online" : "offline") }
         self.online = online
         if online || backupNetwork.isEmpty {
             offlineSince = nil
@@ -176,18 +177,79 @@ final class Reconnector {
         if !online { schedule() }
     }
 
-    /// Scans for the network and joins it with the password macOS saved when you joined it once.
-    private func join(_ name: String) -> Bool {
-        guard let wifi = CWWiFiClient.shared().interface(), let device = wifi.interfaceName else { return false }
-        if !wifi.powerOn() { try? wifi.setPower(true) }
-        if wifi.ssid() == name { return false }
-        guard let network = (try? wifi.scanForNetworks(withName: name))?.first(where: { $0.ssid == name }) else {
-            return false
+    /// Joins the network with the password macOS saved when you joined it once.
+    func join(_ name: String) -> Bool {
+        guard let wifi = CWWiFiClient.shared().interface(), let device = wifi.interfaceName else {
+            log("no Wi-Fi interface"); return false
         }
-        if (try? wifi.associate(to: network, password: nil)) != nil { return true }
-        // Fallback: networksetup takes the password from the keychain entry macOS saved.
-        let result = run("/usr/sbin/networksetup", ["-setairportnetwork", device, name])
-        return result.status == 0 && !result.out.lowercased().contains("could not")
+        if !wifi.powerOn() { log("Wi-Fi was off, turning on"); try? wifi.setPower(true) }
+        // Without Location access macOS hides network names from the scan, so the scan is only a
+        // shortcut; networksetup below joins by name and needs no Location access.
+        let target = normalized(name)
+        do {
+            let found = try wifi.scanForNetworks(withName: name)
+            log("scan: \(found.count) network(s), names visible: \(found.contains { $0.ssid != nil })")
+            let password = backupPassword(for: name)
+            log("password in keychain: \(password != nil)")
+            // A phone hotspot can show up more than once (2.4 and 5 GHz); try the strongest first.
+            let matches = found.filter { $0.ssid.map(normalized) == target }.sorted { $0.rssiValue > $1.rssiValue }
+            for network in matches {
+                do {
+                    try wifi.associate(to: network, password: password)
+                    log("joined \(name) (CoreWLAN)"); return true
+                } catch {
+                    let e = error as NSError
+                    log("CoreWLAN join failed: \(e.domain) \(e.code), channel \(network.wlanChannel?.channelNumber ?? 0), rssi \(network.rssiValue)")
+                }
+            }
+        } catch { log("scan failed: \(error.localizedDescription)") }
+        let result = run("/usr/sbin/networksetup", ["-setairportnetwork", device, name], stderr: true)
+        let out = result.out.trimmingCharacters(in: .whitespacesAndNewlines)
+        let failed = result.status != 0 || ["could not", "failed", "error"].contains { out.lowercased().contains($0) }
+        log("networksetup: status \(result.status), \(out.isEmpty ? "no output" : out)")
+        return !failed
+    }
+
+    private func normalized(_ s: String) -> String {
+        s.precomposedStringWithCanonicalMapping.lowercased(with: Locale(identifier: "tr"))
+    }
+}
+
+// The backup network's password lives in the login keychain, never in a file. macOS does not
+// hand apps the Wi-Fi passwords it saved itself, so Uyku keeps its own copy.
+
+private func keychainQuery(_ network: String) -> [String: Any] {
+    [kSecClass as String: kSecClassGenericPassword,
+     kSecAttrService as String: "Uyku backup network",
+     kSecAttrAccount as String: network]
+}
+
+func backupPassword(for network: String) -> String? {
+    var query = keychainQuery(network)
+    query[kSecReturnData as String] = true
+    var item: CFTypeRef?
+    guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data else { return nil }
+    return String(data: data, encoding: .utf8)
+}
+
+func saveBackupPassword(_ password: String, for network: String) {
+    SecItemDelete(keychainQuery(network) as CFDictionary)
+    guard !password.isEmpty else { return }
+    var query = keychainQuery(network)
+    query[kSecValueData as String] = Data(password.utf8)
+    let status = SecItemAdd(query as CFDictionary, nil)
+    log("password saved to keychain: \(status == errSecSuccess)")
+}
+
+/// Appends a line to ~/Library/Logs/Uyku.log, so a failed reconnect can be traced afterwards.
+func log(_ text: String) {
+    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Uyku.log")
+    let stamp = ISO8601DateFormatter().string(from: Date())
+    guard let data = "\(stamp) \(text)\n".data(using: .utf8) else { return }
+    if let handle = try? FileHandle(forWritingTo: url) {
+        handle.seekToEndOfFile(); handle.write(data); try? handle.close()
+    } else {
+        try? data.write(to: url)
     }
 }
 
@@ -303,7 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         reconnector.start()
-        if !backupNetwork.isEmpty { location.requestWhenInUseAuthorization() }
+        if !backupNetwork.isEmpty { askForLocation() }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
             button.target = self
@@ -448,20 +510,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let alert = NSAlert()
         alert.messageText = L("Bağlantı giderse hangi ağa katılsın?", "Which network should Uyku join when offline?")
         alert.informativeText = L(
-            "Örneğin telefonunun hotspot adı. Uyku yalnız internet yokken bu ağı arar: ilk 10 dakika 30 saniyede bir, sonra 2 dakikada bir. Bu ağa bir kez elle bağlanmış olman gerekir; şifreyi macOS saklar. Boş bırakırsan kapanır.",
-            "For example your phone's hotspot. Uyku looks for it only while there is no connection: every 30 seconds for the first 10 minutes, then every 2 minutes. Join it once by hand first so macOS keeps its password. Leave it empty to turn this off.")
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+            "Örneğin telefonunun hotspot adı. Uyku yalnız internet yokken bu ağı arar: ilk 10 dakika 30 saniyede bir, sonra 2 dakikada bir. Şifre Anahtar Zinciri’nde saklanır, dosyaya yazılmaz. Boş bırakırsan kapanır.",
+            "For example your phone's hotspot. Uyku looks for it only while there is no connection: every 30 seconds for the first 10 minutes, then every 2 minutes. The password is kept in your keychain, never in a file. Leave it empty to turn this off.")
+        let field = NSTextField(frame: NSRect(x: 0, y: 30, width: 260, height: 24))
         field.stringValue = backupNetwork
         field.placeholderString = L("Ağ adı", "Network name")
-        alert.accessoryView = field
+        let secret = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        secret.placeholderString = backupNetwork.isEmpty || backupPassword(for: backupNetwork) == nil
+            ? L("Şifre", "Password") : L("Şifre kayıtlı (değiştirmek için yaz)", "Password saved (type to change)")
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 54))
+        box.addSubview(field); box.addSubview(secret)
+        field.nextKeyView = secret
+        alert.accessoryView = box
         alert.addButton(withTitle: L("Kaydet", "Save"))
         alert.addButton(withTitle: L("Vazgeç", "Cancel"))
         NSApp.activate(ignoringOtherApps: true)
         alert.window.initialFirstResponder = field
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         backupNetwork = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !backupNetwork.isEmpty { location.requestWhenInUseAuthorization() }
+        if !backupNetwork.isEmpty, !secret.stringValue.isEmpty { saveBackupPassword(secret.stringValue, for: backupNetwork) }
+        if !backupNetwork.isEmpty { askForLocation() }
         reconnector.settingsChanged()
+    }
+
+    /// A menu bar app has to come forward and ask for "always" access, or macOS never shows the
+    /// prompt and never lists the app under Location Services.
+    private func askForLocation() {
+        log("location status: \(location.authorizationStatus.rawValue)")
+        guard location.authorizationStatus == .notDetermined else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        location.requestAlwaysAuthorization()
+        location.startUpdatingLocation()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { self.location.stopUpdatingLocation() }
     }
 
     @objc private func togglePasswordless() {
@@ -530,6 +610,10 @@ func renderPreview(to path: String) {
 let arguments = CommandLine.arguments
 if let i = arguments.firstIndex(of: "--render-icon"), i + 1 < arguments.count { renderAppIcon(to: arguments[i + 1]); exit(0) }
 if let i = arguments.firstIndex(of: "--render-preview"), i + 1 < arguments.count { renderPreview(to: arguments[i + 1]); exit(0) }
+if arguments.contains("--try-backup") {   // one join attempt now, for testing
+    print(backupNetwork.isEmpty ? "no backup network set" : (Reconnector().join(backupNetwork) ? "joined" : "not joined"))
+    exit(0)
+}
 if arguments.contains("--login-off") { try? SMAppService.mainApp.unregister(); exit(0) }
 if arguments.contains("--login-status") { print(SMAppService.mainApp.status == .enabled ? "enabled" : "disabled"); exit(0) }
 

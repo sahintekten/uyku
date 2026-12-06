@@ -52,9 +52,10 @@ With the lid closed and the Mac in a bag, it can lose your home Wi-Fi and sit of
 
 - While the Mac is online, Uyku does nothing. It never switches you away from a working network.
 - Once the connection drops, it waits 30 seconds, then looks for the backup network every 30 seconds for the first 10 minutes and every 2 minutes after that.
-- Join the backup network once by hand first. macOS keeps its password in the keychain; Uyku never sees or stores it.
+- Type the network's password once in the same window. macOS does not give apps the Wi-Fi passwords it saved, so Uyku keeps its own copy in your login keychain, never in a file.
 - macOS shows Wi-Fi names only to apps with Location access, so Uyku asks for it when you set a network.
-- On an iPhone, turn on **Allow Others to Join** under Personal Hotspot so the hotspot stays visible.
+- An iPhone broadcasts its hotspot only while the Personal Hotspot screen is open. For a phone signed in to your Apple ID, also set **Ask to join hotspots** to **Automatic** in System Settings › Wi-Fi: macOS then joins it over Bluetooth by itself.
+- Each attempt is written to `~/Library/Logs/Uyku.log`.
 
 ## The password
 
